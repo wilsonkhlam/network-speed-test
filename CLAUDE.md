@@ -40,7 +40,9 @@ go build -o udpclient ./cmd/udpclient
 - `main.go` — HTTP server (ping/download/upload/info handlers) + UDP listener goroutine
   in one file. The download payload is a 1 MiB random buffer generated once at startup
   and reused — this is critical for accuracy, per-request `crypto/rand` would cap
-  measured throughput well below the wire speed.
+  measured throughput well below the wire speed. The `static/` directory is embedded
+  into the binary via `//go:embed`, so the executable is self-contained and doesn't
+  need the source tree on disk to serve the UI.
 - `cmd/udpclient/main.go` — UDP CLI client with flags (`-server`, `-duration`, `-mode`,
   `-rate`).
 - `static/` — index.html, styles.css, app.js. The browser runs three phases in

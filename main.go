@@ -2,11 +2,13 @@ package main
 
 import (
 	"crypto/rand"
+	"embed"
 	"encoding/binary"
 	"encoding/json"
 	"flag"
 	"fmt"
 	"io"
+	"io/fs"
 	"log"
 	"net"
 	"net/http"
@@ -22,16 +24,28 @@ const version = "1.0.0"
 // which would otherwise cap measured throughput well below the wire speed.
 const payloadSize = 1 << 20
 
+// embeddedStatic bundles static/ into the binary so the executable is fully
+// self-contained — copy it anywhere and it runs without the source tree.
+//
+//go:embed static
+var embeddedStatic embed.FS
+
 var (
-	payload  = make([]byte, payloadSize)
-	httpPort int
-	udpPort  int
+	payload    = make([]byte, payloadSize)
+	staticRoot fs.FS
+	httpPort   int
+	udpPort    int
 )
 
 func init() {
 	if _, err := rand.Read(payload); err != nil {
 		log.Fatalf("filling payload buffer: %v", err)
 	}
+	sub, err := fs.Sub(embeddedStatic, "static")
+	if err != nil {
+		log.Fatalf("embed sub: %v", err)
+	}
+	staticRoot = sub
 }
 
 func main() {
@@ -41,7 +55,7 @@ func main() {
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/", indexHandler)
-	mux.Handle("/static/", http.StripPrefix("/static/", http.FileServer(http.Dir("static"))))
+	mux.Handle("/static/", http.StripPrefix("/static/", http.FileServer(http.FS(staticRoot))))
 	mux.HandleFunc("/api/ping", pingHandler)
 	mux.HandleFunc("/api/download", downloadHandler)
 	mux.HandleFunc("/api/upload", uploadHandler)
@@ -69,7 +83,7 @@ func indexHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.Header().Set("Cache-Control", "no-store")
-	http.ServeFile(w, r, "static/index.html")
+	http.ServeFileFS(w, r, staticRoot, "index.html")
 }
 
 func pingHandler(w http.ResponseWriter, r *http.Request) {

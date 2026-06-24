@@ -43,6 +43,10 @@ go build -o speed-test .
 ./speed-test
 ```
 
+The frontend (`static/`) is embedded into the binary via `//go:embed`, so the
+executable is fully self-contained — copy it to any machine or directory and it
+runs without the source tree.
+
 ## Find your machine's IP
 
 ```bash
