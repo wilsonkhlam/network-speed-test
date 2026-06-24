@@ -6,6 +6,9 @@
 *.so
 *.dylib
 
+# Cross-compile output (used by .github/workflows/build.yml and local matrix builds)
+/out/
+
 # Go test/build artifacts
 *.test
 *.out
