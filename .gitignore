@@ -1,0 +1,32 @@
+# Compiled binaries
+/speed-test
+/udpclient
+*.exe
+*.dll
+*.so
+*.dylib
+
+# Go test/build artifacts
+*.test
+*.out
+coverage.txt
+coverage.html
+
+# Go workspace files (left out unless explicitly wanted)
+go.work
+go.work.sum
+
+# Editor / IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Local env / secrets
+.env
+.env.local
