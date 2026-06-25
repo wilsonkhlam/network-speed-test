@@ -21,7 +21,9 @@ const CONFIG = {
     uploadDurationMs: 10_000,
     downloadParallel: 6,
     uploadParallel: 4,
-    uploadChunkBytes: 1 << 20, // 1 MiB per ReadableStream pull
+    uploadChunkBytes: 8 * 1024 * 1024, // 8 MiB Blob per XHR — large enough that
+                                        // per-request JS overhead is negligible
+                                        // vs. wire time even at gigabit rates
     sampleIntervalMs: 100,
     gaugeMaxMbps: 1000,
     // Slow-start filter: discard the first 15% and last 5% of throughput
@@ -37,6 +39,7 @@ const state = {
     phase: "idle", // idle | ping | download | upload | complete
     running: false,
     abortController: null,
+    activeXhrs: [], // tracked so Stop can xhr.abort() them
     results: { ping: 0, jitter: 0, download: 0, upload: 0 },
 };
 
@@ -278,7 +281,14 @@ async function runDownloadPhase() {
     renderResults();
 }
 
-// ---------- upload (streaming fetch) ----------
+// ---------- upload (XHR with streaming progress) ----------
+//
+// We tried fetch + ReadableStream here so the browser's flow control could
+// govern chunk generation. It regressed badly — per-pull JS overhead and bursty
+// scheduling made upload report a fraction of download on localhost. XHR with
+// large Blob chunks is the right tool: kernel send buffers drain in microseconds
+// at gigabit rates, so xhr.upload.onprogress tracks actual wire throughput
+// closely enough that the same percentile math as download applies cleanly.
 
 async function runUploadPhase() {
     setPhase("upload");
@@ -286,45 +296,52 @@ async function runUploadPhase() {
     setGauge(0);
     renderResults();
 
-    const phaseController = new AbortController();
-    const onGlobalAbort = () => phaseController.abort();
-    state.abortController.signal.addEventListener("abort", onGlobalAbort);
-
     const startTime = performance.now();
     let totalBytes = 0;
     const samples = [];
     let phaseEnded = false;
+    state.activeXhrs = [];
 
-    // The ReadableStream's pull() is invoked by the browser's flow control:
-    // it only asks for another chunk when the previous one has been pushed
-    // down toward the network. totalBytes therefore tracks actual wire-level
-    // throughput, not bytes sitting in a kernel send buffer (which is what
-    // XHR.upload.onprogress measures when handed a big Blob).
-    const worker = async () => {
-        const stream = new ReadableStream({
-            pull(controller) {
-                if (phaseEnded || !state.running) {
-                    controller.close();
-                    return;
-                }
-                const chunk = new Uint8Array(CONFIG.uploadChunkBytes);
-                totalBytes += chunk.length;
-                controller.enqueue(chunk);
-            },
+    const chunk = new Uint8Array(CONFIG.uploadChunkBytes);
+
+    const uploadOne = () =>
+        new Promise((resolve) => {
+            const xhr = new XMLHttpRequest();
+            xhr.open("POST", "/api/upload", true);
+            xhr.responseType = "text";
+
+            let lastLoaded = 0;
+            let settled = false;
+            const cleanup = () => {
+                xhr.upload.onprogress = null;
+                const i = state.activeXhrs.indexOf(xhr);
+                if (i >= 0) state.activeXhrs.splice(i, 1);
+            };
+            const finish = () => {
+                if (settled) return;
+                settled = true;
+                cleanup();
+                resolve();
+            };
+
+            xhr.upload.onprogress = (e) => {
+                // e.loaded is bytes accepted by the network stack for this XHR;
+                // delta vs. last tick is genuinely on the wire.
+                totalBytes += e.loaded - lastLoaded;
+                lastLoaded = e.loaded;
+            };
+            xhr.onload = () => {
+                if (phaseEnded || !state.running) return finish();
+                // Loop another chunk — keeps all upload connections hot for the
+                // full window without holding a single enormous Blob in memory.
+                uploadOne().then(finish);
+            };
+            xhr.onerror = () => finish();
+            xhr.onabort = () => finish();
+
+            state.activeXhrs.push(xhr);
+            xhr.send(chunk);
         });
-        try {
-            await fetch("/api/upload", {
-                method: "POST",
-                body: stream,
-                duplex: "half", // required by the spec for streaming request bodies
-                signal: phaseController.signal,
-                headers: { "Content-Type": "application/octet-stream" },
-            });
-        } catch (e) {
-            if (e.name === "AbortError") return;
-            throw e;
-        }
-    };
 
     const liveUpdater = setInterval(() => {
         const t = performance.now() - startTime;
@@ -337,12 +354,17 @@ async function runUploadPhase() {
         }
     }, CONFIG.sampleIntervalMs);
 
-    const workers = Array.from({ length: CONFIG.uploadParallel }, worker);
+    const workers = Array.from({ length: CONFIG.uploadParallel }, uploadOne);
 
     await sleep(CONFIG.uploadDurationMs);
     phaseEnded = true;
     clearInterval(liveUpdater);
-    state.abortController.signal.removeEventListener("abort", onGlobalAbort);
+
+    // Abort any in-flight XHR so workers resolve promptly.
+    for (const xhr of state.activeXhrs) {
+        try { xhr.abort(); } catch {}
+    }
+    state.activeXhrs = [];
 
     await Promise.allSettled(workers);
 
@@ -383,6 +405,10 @@ async function runTest() {
 function stopTest() {
     state.running = false;
     if (state.abortController) state.abortController.abort();
+    for (const xhr of state.activeXhrs) {
+        try { xhr.abort(); } catch {}
+    }
+    state.activeXhrs = [];
     setPhase("idle", "Stopped");
 }
 
