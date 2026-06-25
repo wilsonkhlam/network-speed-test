@@ -1,15 +1,34 @@
-// speed-test frontend — orchestrates ping / download / upload phases and
-// updates the gauge + result cards live. Designed to be dependency-free.
+// speed-test frontend — orchestrates ping / download / upload phases.
+//
+// Accuracy techniques applied (per the "how pro speed tests work" playbook):
+//   - WebSocket ping: one upgrade, then every sample is a single frame each
+//     way. No per-ping HTTP header parsing or repeated TCP setup.
+//   - Throughput is sampled every 100 ms, then the final number is the 90th
+//     percentile of the steady-state window (first 15% and last 5% discarded)
+//     — this filters out TCP slow-start and tail buffering instead of
+//     averaging raw noise.
+//   - Upload uses fetch with a ReadableStream body so the browser's flow
+//     control governs how fast we generate data; this avoids the XHR "buffer
+//     bloat" artifact where progress reports bytes still sitting in kernel
+//     send buffers.
+//   - Cache-busting query string on download as belt-and-suspenders against
+//     any caching layer.
 
 const CONFIG = {
     pingSamples: 15,
+    pingIntervalMs: 50,
     downloadDurationMs: 10_000,
     uploadDurationMs: 10_000,
     downloadParallel: 6,
     uploadParallel: 4,
-    uploadChunkBytes: 8 * 1024 * 1024, // 8 MiB per POST
+    uploadChunkBytes: 1 << 20, // 1 MiB per ReadableStream pull
+    sampleIntervalMs: 100,
     gaugeMaxMbps: 1000,
-    liveUpdateIntervalMs: 100,
+    // Slow-start filter: discard the first 15% and last 5% of throughput
+    // samples, then take the 90th percentile of what remains.
+    discardStart: 0.15,
+    discardEnd: 0.05,
+    percentile: 0.90,
 };
 
 const ARC_LENGTH = 471.24; // 270° arc at r=100, matches the SVG path in index.html
@@ -18,13 +37,12 @@ const state = {
     phase: "idle", // idle | ping | download | upload | complete
     running: false,
     abortController: null,
-    activeXhrs: [],
     results: { ping: 0, jitter: 0, download: 0, upload: 0 },
 };
 
 const $ = (id) => document.getElementById(id);
 
-// ---------- helpers ----------
+// ---------- math helpers ----------
 
 function median(arr) {
     if (!arr.length) return 0;
@@ -40,6 +58,36 @@ function jitterOf(arr) {
     }
     return sum / (arr.length - 1);
 }
+
+// computeSpeed applies slow-start filtering and 90th-percentile selection to a
+// list of cumulative-bytes-vs-time samples. Returns steady-state Mbps.
+//
+// samples: array of { t: ms_since_start, bytes: cumulative_bytes }
+function computeSpeed(samples) {
+    if (samples.length < 4) return 0;
+
+    const rates = [];
+    for (let i = 1; i < samples.length; i++) {
+        const dt = samples[i].t - samples[i - 1].t;
+        const db = samples[i].bytes - samples[i - 1].bytes;
+        if (dt > 0) rates.push((db * 8) / (dt / 1000) / 1e6);
+    }
+    if (rates.length === 0) return 0;
+
+    const startIdx = Math.floor(rates.length * CONFIG.discardStart);
+    const endIdx = Math.ceil(rates.length * (1 - CONFIG.discardEnd));
+    const steady = rates.slice(startIdx, endIdx);
+    if (steady.length === 0) return 0;
+
+    const sorted = [...steady].sort((a, b) => a - b);
+    const idx = Math.min(
+        Math.floor(sorted.length * CONFIG.percentile),
+        sorted.length - 1
+    );
+    return sorted[idx];
+}
+
+// ---------- formatting ----------
 
 function formatSpeed(mbps) {
     if (!mbps || mbps < 0) return "—";
@@ -66,8 +114,10 @@ function setPhase(phase, label) {
     state.phase = phase;
     $("phase-label").textContent = label ?? phaseLabel(phase);
     document.querySelectorAll(".result-card").forEach((c) => c.classList.remove("active"));
-    if (phase === "ping") $("ping-value").closest(".result-card").classList.add("active");
-    if (phase === "ping") $("jitter-value").closest(".result-card").classList.add("active");
+    if (phase === "ping") {
+        $("ping-value").closest(".result-card").classList.add("active");
+        $("jitter-value").closest(".result-card").classList.add("active");
+    }
     if (phase === "download") $("download-value").closest(".result-card").classList.add("active");
     if (phase === "upload") $("upload-value").closest(".result-card").classList.add("active");
 }
@@ -102,7 +152,32 @@ function setButton(running) {
     document.querySelector(".gauge").classList.toggle("idle", !running);
 }
 
-// ---------- test phases ----------
+// ---------- ping (WebSocket) ----------
+
+function wsUrl() {
+    const proto = location.protocol === "https:" ? "wss:" : "ws:";
+    return `${proto}//${location.host}/ws`;
+}
+
+// wsRoundTrip sends a tiny payload and resolves with the round-trip time in ms.
+function wsRoundTrip(ws) {
+    return new Promise((resolve, reject) => {
+        const t0 = performance.now();
+        const onMessage = () => {
+            ws.removeEventListener("message", onMessage);
+            ws.removeEventListener("error", onError);
+            resolve(performance.now() - t0);
+        };
+        const onError = (e) => {
+            ws.removeEventListener("message", onMessage);
+            ws.removeEventListener("error", onError);
+            reject(e);
+        };
+        ws.addEventListener("message", onMessage);
+        ws.addEventListener("error", onError);
+        ws.send("p");
+    });
+}
 
 async function runPingPhase() {
     setPhase("ping");
@@ -110,34 +185,37 @@ async function runPingPhase() {
     state.results.jitter = 0;
     renderResults();
 
-    const samples = [];
-    for (let i = 0; i < CONFIG.pingSamples; i++) {
-        if (!state.running) return;
-        const t0 = performance.now();
-        try {
-            await fetch("/api/ping?t=" + i, {
-                cache: "no-store",
-                signal: state.abortController.signal,
-            });
-        } catch (e) {
-            if (e.name === "AbortError") return;
-            throw e;
-        }
-        samples.push(performance.now() - t0);
+    // Single upgrade, reused for all samples — no per-ping TCP/TLS work.
+    const ws = new WebSocket(wsUrl());
+    await new Promise((resolve, reject) => {
+        ws.addEventListener("open", () => resolve(), { once: true });
+        ws.addEventListener("error", reject, { once: true });
+    });
 
-        // Live ping display: skip the first sample (TCP warmup) for the running median.
-        const live = samples.length > 1 ? samples.slice(1) : samples;
-        state.results.ping = median(live);
-        state.results.jitter = jitterOf(live);
-        renderResults();
+    const samples = [];
+    try {
+        for (let i = 0; i < CONFIG.pingSamples; i++) {
+            if (!state.running) return;
+            samples.push(await wsRoundTrip(ws));
+
+            // Live update — skip the first sample (WS warmup) for running stats.
+            const live = samples.length > 1 ? samples.slice(1) : samples;
+            state.results.ping = median(live);
+            state.results.jitter = jitterOf(live);
+            renderResults();
+            await sleep(CONFIG.pingIntervalMs);
+        }
+    } finally {
+        ws.close();
     }
 
-    // Discard the first sample (TCP handshake / warmup) for the final number.
-    const filtered = samples.slice(1);
+    const filtered = samples.slice(1); // discard first sample (warmup)
     state.results.ping = median(filtered);
     state.results.jitter = jitterOf(filtered);
     renderResults();
 }
+
+// ---------- download ----------
 
 async function runDownloadPhase() {
     setPhase("download");
@@ -151,40 +229,43 @@ async function runDownloadPhase() {
 
     const startTime = performance.now();
     let totalBytes = 0;
+    const samples = [];
 
     const worker = async () => {
+        // Cachebuster per worker — defeats any caching/proxy layer in addition
+        // to the server's Cache-Control: no-store header.
+        const bust = Math.random().toString(36).slice(2);
         try {
-            const resp = await fetch("/api/download", {
+            const resp = await fetch(`/api/download?bust=${bust}`, {
                 cache: "no-store",
                 signal: phaseController.signal,
                 headers: { "Accept-Encoding": "identity" },
             });
             const reader = resp.body.getReader();
-            // Read until the controller aborts us (handled as AbortError below).
             while (true) {
                 const { done, value } = await reader.read();
                 if (done) break;
                 if (value) totalBytes += value.length;
             }
         } catch (e) {
-            if (e.name === "AbortError") return; // expected when the timed window ends
+            if (e.name === "AbortError") return;
             throw e;
         }
     };
 
     const liveUpdater = setInterval(() => {
-        const elapsed = (performance.now() - startTime) / 1000;
-        if (elapsed > 0) {
-            const mbps = (totalBytes * 8) / elapsed / 1e6;
+        const t = performance.now() - startTime;
+        samples.push({ t, bytes: totalBytes });
+        if (t > 0) {
+            const mbps = (totalBytes * 8) / (t / 1000) / 1e6;
             setGauge(mbps);
             state.results.download = mbps;
             renderResults();
         }
-    }, CONFIG.liveUpdateIntervalMs);
+    }, CONFIG.sampleIntervalMs);
 
     const workers = Array.from({ length: CONFIG.downloadParallel }, worker);
 
-    // Let the download run for the configured window, then stop.
     await sleep(CONFIG.downloadDurationMs);
     phaseController.abort();
     clearInterval(liveUpdater);
@@ -192,11 +273,12 @@ async function runDownloadPhase() {
 
     await Promise.allSettled(workers);
 
-    const elapsed = (performance.now() - startTime) / 1000;
-    state.results.download = elapsed > 0 ? (totalBytes * 8) / elapsed / 1e6 : 0;
+    state.results.download = computeSpeed(samples);
     setGauge(state.results.download);
     renderResults();
 }
+
+// ---------- upload (streaming fetch) ----------
 
 async function runUploadPhase() {
     setPhase("upload");
@@ -204,61 +286,67 @@ async function runUploadPhase() {
     setGauge(0);
     renderResults();
 
+    const phaseController = new AbortController();
+    const onGlobalAbort = () => phaseController.abort();
+    state.abortController.signal.addEventListener("abort", onGlobalAbort);
+
     const startTime = performance.now();
     let totalBytes = 0;
+    const samples = [];
     let phaseEnded = false;
 
-    const chunk = new Uint8Array(CONFIG.uploadChunkBytes);
-    // Leave it zeroed — server reads to discard, content doesn't matter.
-
-    const phaseEnded_ = () => phaseEnded || !state.running || performance.now() - startTime >= CONFIG.uploadDurationMs;
-
-    const uploadOne = () => {
-        if (phaseEnded_()) return Promise.resolve();
-        return new Promise((resolve) => {
-            const xhr = new XMLHttpRequest();
-            xhr.open("POST", "/api/upload", true);
-            let lastLoaded = 0;
-            state.activeXhrs.push(xhr);
-
-            xhr.upload.onprogress = (e) => {
-                totalBytes += e.loaded - lastLoaded;
-                lastLoaded = e.loaded;
-            };
-            const cleanup = () => {
-                state.activeXhrs = state.activeXhrs.filter((x) => x !== xhr);
-            };
-            xhr.onload = () => {
-                cleanup();
-                if (!phaseEnded_()) uploadOne().then(resolve);
-                else resolve();
-            };
-            xhr.onerror = () => { cleanup(); resolve(); };
-            xhr.onabort = () => { cleanup(); resolve(); };
-            xhr.send(chunk);
+    // The ReadableStream's pull() is invoked by the browser's flow control:
+    // it only asks for another chunk when the previous one has been pushed
+    // down toward the network. totalBytes therefore tracks actual wire-level
+    // throughput, not bytes sitting in a kernel send buffer (which is what
+    // XHR.upload.onprogress measures when handed a big Blob).
+    const worker = async () => {
+        const stream = new ReadableStream({
+            pull(controller) {
+                if (phaseEnded || !state.running) {
+                    controller.close();
+                    return;
+                }
+                const chunk = new Uint8Array(CONFIG.uploadChunkBytes);
+                totalBytes += chunk.length;
+                controller.enqueue(chunk);
+            },
         });
+        try {
+            await fetch("/api/upload", {
+                method: "POST",
+                body: stream,
+                duplex: "half", // required by the spec for streaming request bodies
+                signal: phaseController.signal,
+                headers: { "Content-Type": "application/octet-stream" },
+            });
+        } catch (e) {
+            if (e.name === "AbortError") return;
+            throw e;
+        }
     };
 
     const liveUpdater = setInterval(() => {
-        const elapsed = (performance.now() - startTime) / 1000;
-        if (elapsed > 0) {
-            const mbps = (totalBytes * 8) / elapsed / 1e6;
+        const t = performance.now() - startTime;
+        samples.push({ t, bytes: totalBytes });
+        if (t > 0) {
+            const mbps = (totalBytes * 8) / (t / 1000) / 1e6;
             setGauge(mbps);
             state.results.upload = mbps;
             renderResults();
         }
-    }, CONFIG.liveUpdateIntervalMs);
+    }, CONFIG.sampleIntervalMs);
 
-    const workers = Array.from({ length: CONFIG.uploadParallel }, uploadOne);
+    const workers = Array.from({ length: CONFIG.uploadParallel }, worker);
 
     await sleep(CONFIG.uploadDurationMs);
     phaseEnded = true;
     clearInterval(liveUpdater);
+    state.abortController.signal.removeEventListener("abort", onGlobalAbort);
 
-    await Promise.all(workers);
+    await Promise.allSettled(workers);
 
-    const elapsed = (performance.now() - startTime) / 1000;
-    state.results.upload = elapsed > 0 ? (totalBytes * 8) / elapsed / 1e6 : 0;
+    state.results.upload = computeSpeed(samples);
     setGauge(state.results.upload);
     renderResults();
 }
@@ -269,7 +357,6 @@ async function runTest() {
     if (state.running) return;
     state.running = true;
     state.abortController = new AbortController();
-    state.activeXhrs = [];
     state.results = { ping: 0, jitter: 0, download: 0, upload: 0 };
     setButton(true);
     renderResults();
@@ -296,10 +383,6 @@ async function runTest() {
 function stopTest() {
     state.running = false;
     if (state.abortController) state.abortController.abort();
-    state.activeXhrs.forEach((xhr) => {
-        try { xhr.abort(); } catch {}
-    });
-    state.activeXhrs = [];
     setPhase("idle", "Stopped");
 }
 

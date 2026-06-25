@@ -4,13 +4,15 @@ A self-hosted, browser-based network speed test for measuring latency, jitter, d
 
 ## What it measures
 
-| Metric   | How                                                                  | Units      |
-|----------|----------------------------------------------------------------------|------------|
-| Ping     | Median RTT of 15 small HTTP requests (first sample discarded)        | ms         |
-| Jitter   | Mean of consecutive ping deltas (RFC 3550 definition)                | ms         |
-| Download | 6 parallel HTTP streams for 10 s; total bytes ÷ elapsed              | Mbps       |
-| Upload   | 4 parallel HTTP POSTs of 8 MiB chunks for 10 s; total bytes ÷ elapsed | Mbps       |
-| UDP      | Separate CLI client (browsers can't open UDP sockets)                | Mbps + ppps + loss |
+| Metric   | How                                                                          | Units              |
+|----------|------------------------------------------------------------------------------|--------------------|
+| Ping     | WebSocket echo, 15 samples (first discarded); median RTT                     | ms                 |
+| Jitter   | Mean of consecutive ping deltas (RFC 3550 definition)                        | ms                 |
+| Download | 6 parallel HTTP streams for 10 s; 90th percentile of steady-state samples    | Mbps               |
+| Upload   | 4 parallel streaming-POST (fetch + ReadableStream) for 10 s; 90th percentile | Mbps               |
+| UDP      | Separate CLI client (browsers can't open UDP sockets)                        | Mbps + ppps + loss |
+
+Steady-state sampling means the first 15% of throughput samples (TCP slow start) and last 5% (tail buffering) are discarded before taking the percentile, so the reported number reflects the link's actual sustained capacity rather than averaging in TCP ramp-up noise.
 
 ## Run the server
 
@@ -86,11 +88,16 @@ Flags:
 
 ## How accurate is this?
 
-The download payload is a single 1 MiB random buffer generated once at startup and reused for every request. This avoids the CPU cost of regenerating random data per request, which would otherwise cap measured throughput well below the wire speed on fast machines.
+Several techniques borrowed from how Ookla and Fast.com work:
 
-HTTP compression is explicitly disabled (`Accept-Encoding: identity`) on download so the byte count reflects what actually crossed the network.
+- **WebSocket ping** instead of HTTP ping. One WS upgrade, then every sample is a single frame each way — no per-ping HTTP header parsing or repeated TCP setup. This matters most on a LAN, where the HTTP overhead would otherwise dominate the sub-millisecond RTT.
+- **Steady-state sampling.** Throughput is sampled every 100 ms during the test; the first 15% of samples (TCP slow start) and last 5% (tail buffering) are discarded, and the reported number is the 90th percentile of what remains.
+- **Streaming upload.** The browser generates POST body data on demand via a `ReadableStream` whose `pull()` is governed by network-level flow control. This avoids the "buffer bloat" artifact where XHR reports bytes still sitting in the kernel send buffer.
+- **RAM-backed download payload.** A single 1 MiB random buffer is generated once at startup and reused — avoids the CPU cost of per-request `crypto/rand`, which would otherwise cap measured throughput well below the wire speed.
+- **Compression disabled** (`Accept-Encoding: identity`) and per-request cachebusting query string, so the byte count reflects what actually crossed the network.
+- **6 parallel downloads / 4 parallel uploads** to saturate links that exceed single-connection TCP window limits.
 
-On localhost you should see download speeds in the hundreds of Mbps to low Gbps; on Wi-Fi a few hundred Mbps; on wired gigabit, near 1 Gbps.
+On localhost you should see ping around 0.05–0.3 ms, download/upload in the tens of Gbps; on Wi-Fi a few hundred Mbps; on wired gigabit, near 1 Gbps.
 
 ## Project layout
 

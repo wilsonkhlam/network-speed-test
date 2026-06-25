@@ -32,22 +32,29 @@ go build -o udpclient ./cmd/udpclient
   Never kill that Java process — it's not ours.
 - **No TLS / no HTTP/2.** Internal LAN only. HTTP/1.1 with parallel connections is
   sufficient and keeps the binary dependency-free.
-- **No third-party Go deps.** Standard library only. Adding deps requires a strong
+- **Go deps: standard library only, with one exception** — `github.com/coder/websocket`
+  (zero transitive deps) for low-overhead WebSocket ping, since browsers can't get
+  sub-millisecond RTT accuracy over plain HTTP. Adding further deps requires a strong
   reason and should be flagged to the user.
 
 ## Architecture
 
-- `main.go` — HTTP server (ping/download/upload/info handlers) + UDP listener goroutine
+- `main.go` — HTTP server (ping/download/upload/info/ws handlers) + UDP listener goroutine
   in one file. The download payload is a 1 MiB random buffer generated once at startup
   and reused — this is critical for accuracy, per-request `crypto/rand` would cap
   measured throughput well below the wire speed. The `static/` directory is embedded
   into the binary via `//go:embed`, so the executable is self-contained and doesn't
-  need the source tree on disk to serve the UI.
+  need the source tree on disk to serve the UI. The `/ws` endpoint is a WebSocket
+  echo server (via `github.com/coder/websocket`) used by the browser for sub-millisecond
+  latency measurement.
 - `cmd/udpclient/main.go` — UDP CLI client with flags (`-server`, `-duration`, `-mode`,
   `-rate`).
 - `static/` — index.html, styles.css, app.js. The browser runs three phases in
-  sequence: ping (15 sequential GETs) → download (6 parallel fetch streams, 10s) →
-  upload (4 parallel XHR POSTs, 10s). Results shown live in a gauge + cards.
+  sequence: ping (15 WebSocket round trips over one upgraded connection, first sample
+  discarded) → download (6 parallel fetch streams for 10s with cachebusted URLs) →
+  upload (4 parallel fetch-with-ReadableStream-body POSTs for 10s). Final download
+  and upload numbers use the 90th percentile of steady-state throughput samples
+  (first 15% and last 5% discarded) to filter TCP slow-start and tail buffering.
 - UDP protocol: first byte is opcode — `'P'` probe/echo, `'S'` stream/count, `'Q'`
   query, `'X'` reset. Response to `'Q'` is `'R' + uint64 packets + uint64 bytes`.
 
@@ -68,9 +75,9 @@ Then open `http://localhost:18080` in a browser and click Start. Visual/interact
 behavior must be checked in a real browser — type-checks and curl smoke tests do not
 catch UI bugs.
 
-On localhost expect: ping < 1 ms, download/upload in the tens of Gbps, UDP throughput
-several Gbps with near-zero loss. Real LAN numbers will be much lower and are bounded
-by the link, not the tool.
+On localhost expect: ping < 0.5 ms (WebSocket), download/upload in the tens of Gbps,
+UDP throughput several Gbps with near-zero loss. Real LAN numbers will be much lower
+and are bounded by the link, not the tool.
 
 ## Code style
 

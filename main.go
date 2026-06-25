@@ -14,6 +14,8 @@ import (
 	"net/http"
 	"sync/atomic"
 	"time"
+
+	"github.com/coder/websocket"
 )
 
 const version = "1.0.0"
@@ -60,6 +62,7 @@ func main() {
 	mux.HandleFunc("/api/download", downloadHandler)
 	mux.HandleFunc("/api/upload", uploadHandler)
 	mux.HandleFunc("/api/info", infoHandler)
+	mux.HandleFunc("/ws", wsHandler)
 
 	go startUDPServer(udpPort)
 
@@ -133,6 +136,32 @@ func infoHandler(w http.ResponseWriter, r *http.Request) {
 		"httpPort": httpPort,
 		"udpPort":  udpPort,
 	})
+}
+
+// wsHandler accepts a WebSocket connection and echoes back any message it
+// receives. The browser uses this for low-overhead ping measurement: it
+// sends a small payload and times how long the echo takes to come back.
+// Unlike HTTP ping, there's no per-message header parsing or repeated TCP
+// round trips — the upgrade happens once, then every ping is a single WS frame
+// each way. Coder/websocket's default origin check rejects cross-origin
+// connections, which is what we want for an internal LAN tool.
+func wsHandler(w http.ResponseWriter, r *http.Request) {
+	c, err := websocket.Accept(w, r, nil)
+	if err != nil {
+		return
+	}
+	defer c.CloseNow()
+
+	ctx := r.Context()
+	for {
+		_, data, err := c.Read(ctx)
+		if err != nil {
+			return
+		}
+		if err := c.Write(ctx, websocket.MessageText, data); err != nil {
+			return
+		}
+	}
 }
 
 // startUDPServer runs a simple echo/count UDP protocol used by cmd/udpclient
